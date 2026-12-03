@@ -19,8 +19,8 @@ function printHelp() {
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
       `  forma-3d eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--draw blueprint.svg] [file|-]\n` +
-      `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
-      `  forma-3d draw --out blueprint.svg [file|-]\n` +
+      `  forma-3d render [--scene] [--size 512] --out preview.png [file|-]\n` +
+      `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d version | --version | -V\n\n` +
@@ -190,11 +190,15 @@ async function main() {
         await writeFile(outPath, session.exportBytes(ext));
       }
     }
+    // `--scene` previews and blueprints cover every named part, matching the native CLI and MCP.
     if (renderPath) {
-      await writeFile(renderPath, session.exportBytes("png", { size: renderSize }));
+      const png = exportScene
+        ? session.exportScenePngBytes(renderSize)
+        : session.exportBytes("png", { size: renderSize });
+      await writeFile(renderPath, png);
     }
     if (drawPath) {
-      await writeFile(drawPath, session.exportBytes("svg"));
+      await writeFile(drawPath, exportScene ? session.exportSceneSvg() : session.exportBytes("svg"));
     }
 
     if (asJson) {

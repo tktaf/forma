@@ -158,6 +158,29 @@ section(flange, 0.0)
   const mmSvgText = readFileSync(mmSvg, "utf-8");
   assert.ok(mmSvgText.includes("100.000 mm") && mmSvgText.includes("mm^3"), "SVG labels reflect --unit mm");
 
+  // CLI --scene --render/--draw must cover every named part, not just the first
+  const twoParts = "left = box(1,1,1, at=(-2,0,0))\nright = cyl(0.5, 1, at=(2,0,0))\n";
+  const scenePng = join(tmp, "scene.png");
+  const sceneSvg = join(tmp, "scene.svg");
+  execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--scene", "--render", scenePng, "--size", "256", "--draw", sceneSvg],
+    { input: twoParts, encoding: "utf-8" }
+  );
+  const sceneEngine = await loadForma();
+  const ss = sceneEngine.createSession();
+  ss.eval(twoParts, { strict: true });
+  assert.ok(
+    readFileSync(scenePng).equals(Buffer.from(ss.exportScenePngBytes(256))),
+    "CLI --scene --render must match exportScenePngBytes"
+  );
+  assert.equal(readFileSync(sceneSvg, "utf-8"), ss.exportSceneSvg(), "CLI --scene --draw must match exportSceneSvg");
+  assert.ok(
+    !readFileSync(scenePng).equals(Buffer.from(ss.exportBytes("png", { size: 256 }))),
+    "scene render must differ from the single-part render"
+  );
+  ss.free();
+
   // Unknown CLI flags exit with status 2 (usage error)
   let badFlagCode = 0;
   try {
@@ -170,7 +193,8 @@ section(flange, 0.0)
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
-  const recipes = [...skillMd.matchAll(/```forma\n([\s\S]*?)\n```/g)].map((m) => m[1]);
+  // Tolerate CRLF checkouts (core.autocrlf on Windows).
+  const recipes = [...skillMd.matchAll(/```forma\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
   assert.ok(recipes.length >= 4, "SKILL.md has >=4 recipes");
   for (let i = 0; i < recipes.length; i++) {
     const out = execFileSync(process.execPath, [cli, "eval", "--strict"], {

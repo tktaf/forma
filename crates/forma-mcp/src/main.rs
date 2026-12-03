@@ -65,7 +65,46 @@ fn tools_schema() -> Value {
     ])
 }
 
-fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, String) {
+/// Runs a tool and, for a successful `.png` export, also returns the written preview so the
+/// client can show it inline (parity with the WASM server in `bin/forma-mcp.mjs`).
+fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, String, Option<Vec<u8>>) {
+    let (is_err, text) = run_tool(scene, name, args);
+    let png_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|p| name == "export" && !is_err && p.to_lowercase().ends_with(".png"));
+    let png = png_path.and_then(|p| std::fs::read(p).ok()).filter(|b| !b.is_empty());
+    (is_err, text, png)
+}
+
+/// MCP `content` blocks: the text result, plus an `image/png` block when a preview was rendered.
+fn tool_content(text: String, png: Option<&[u8]>) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some(bytes) = png {
+        content.push(json!({ "type": "image", "data": base64_encode(bytes), "mimeType": "image/png" }));
+    }
+    Value::Array(content)
+}
+
+/// Minimal RFC 4648 base64 encoder with padding (zero external crates).
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn run_tool(scene: &mut Scene, name: &str, args: &Value) -> (bool, String) {
     match name {
         "eval" => {
             let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
@@ -275,7 +314,7 @@ fn main() {
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 // Neither stdin nor stdout lock is held across handle_tool_call (avoids lock-order
                 // deadlock with scoped worker threads in boolean.rs), and panics are isolated.
-                let (is_err, text) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (is_err, text, png) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     handle_tool_call(&mut scene, name, &args)
                 })) {
                     Ok(res) => res,
@@ -285,14 +324,14 @@ fn main() {
                             .copied()
                             .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
                             .unwrap_or("internal panic");
-                        (true, format!("ERR: internal panic in tool '{name}': {msg}"))
+                        (true, format!("ERR: internal panic in tool '{name}': {msg}"), None)
                     }
                 };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": text }],
+                        "content": tool_content(text, png.as_deref()),
                         "isError": is_err
                     }
                 })
@@ -307,5 +346,85 @@ fn main() {
         if !write_line(&stdout, &resp) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(raw.as_bytes()), enc, "input {raw:?}");
+        }
+        assert_eq!(base64_encode(&[0xfb, 0xff, 0xbf]), "+/+/");
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("forma_mcp_test_{}_{name}", std::process::id()))
+    }
+
+    fn scene_with_two_parts() -> Scene {
+        let mut scene = Scene::new();
+        let (is_err, text, _) = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "a = box(1,1,1, at=(-2,0,0))\nb = cyl(0.5, 1, at=(2,0,0))" }),
+        );
+        assert!(!is_err, "{text}");
+        scene
+    }
+
+    #[test]
+    fn png_export_returns_written_preview_inline() {
+        let mut scene = scene_with_two_parts();
+        for scene_flag in [false, true] {
+            let path = temp_path(&format!("preview_{scene_flag}.PNG"));
+            let args = json!({ "path": path.to_str().unwrap(), "scene": scene_flag, "size": 128 });
+            let (is_err, text, png) = handle_tool_call(&mut scene, "export", &args);
+            let written = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert!(!is_err, "{text}");
+            let png = png.expect("png export must return the preview bytes");
+            assert_eq!(png, written, "inline image must be the file that was written");
+            assert!(png.starts_with(&PNG_SIGNATURE));
+
+            let content = tool_content(text, Some(&png));
+            assert_eq!(content[0]["type"], "text");
+            assert_eq!(content[1]["type"], "image");
+            assert_eq!(content[1]["mimeType"], "image/png");
+            assert_eq!(content[1]["data"], base64_encode(&written));
+        }
+    }
+
+    #[test]
+    fn non_png_exports_and_errors_return_text_only() {
+        let mut scene = scene_with_two_parts();
+        let glb = temp_path("scene.glb");
+        let (is_err, text, png) =
+            handle_tool_call(&mut scene, "export", &json!({ "path": glb.to_str().unwrap(), "scene": true }));
+        std::fs::remove_file(&glb).ok();
+        assert!(!is_err, "{text}");
+        assert!(png.is_none());
+
+        let missing_dir = temp_path("no_such_dir").join("preview.png");
+        let (is_err, _, png) =
+            handle_tool_call(&mut scene, "export", &json!({ "path": missing_dir.to_str().unwrap() }));
+        assert!(is_err, "export into a missing directory must fail");
+        assert!(png.is_none());
+
+        let content = tool_content("OK".into(), None);
+        assert_eq!(content.as_array().unwrap().len(), 1);
     }
 }
